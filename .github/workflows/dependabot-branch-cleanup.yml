@@ -1,0 +1,59 @@
+name: Dependabot branch cleanup
+
+# GitHub does not delete the branch of a PR it auto-merged for GITHUB_TOKEN, even
+# with "Automatically delete head branches" on, and such a merge starts no
+# workflow. So a schedule removes the leftovers.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dependabot-branch-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    # A manual run can pick any ref; only the default branch's copy may delete.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Delete branches of merged Dependabot PRs
+        shell: bash
+        run: |
+          failed=0
+          git init -q "$RUNNER_TEMP/cleanup"
+          cd "$RUNNER_TEMP/cleanup"
+          gh auth setup-git
+          pulls() {
+            gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" -f per_page=100 "$@" --jq '.[]' | jq -s .
+          }
+          refs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/dependabot" \
+            --jq '.[] | "\(.object.sha) \(.ref | ltrimstr("refs/heads/"))"')
+          while read -r sha branch; do
+            [ -n "$branch" ] || continue
+            from=$(pulls -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$branch")
+            onto=$(pulls -f state=open -f base="$branch")
+            # Delete only a branch that still points at the commit Dependabot's PR
+            # merged, with no open PR from it or onto it.
+            if jq -e --arg sha "$sha" --argjson onto "$onto" '
+              ($onto | length) == 0 and all(.[]; .state != "open") and any(.[];
+                .merged_at != null and .head.sha == $sha and .user.login == "dependabot[bot]")
+              ' <<< "$from" > /dev/null; then
+              echo "Deleting $branch ($sha)"
+              # The lease refuses the deletion if the branch moved since it was read.
+              git push --force-with-lease="refs/heads/$branch:$sha" \
+                "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" ":refs/heads/$branch" || failed=1
+            else
+              echo "Keeping $branch"
+            fi
+          done <<< "$refs"
+          exit "$failed"
