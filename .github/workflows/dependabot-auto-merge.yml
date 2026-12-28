@@ -1,0 +1,84 @@
+name: Dependabot auto-merge
+
+# pull_request, not pull_request_target: GitHub blocks pull_request_target by
+# default in public repositories. The job holds a write token, so it runs no
+# third-party action and never checks out the PR: the decision reads only the
+# verified Dependabot commit through the API.
+on: pull_request
+
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # Repository variable: 'true' once CI is strong enough to catch breaking changes.
+      MERGE_MAJORS: ${{ vars.DEPENDABOT_MERGE_MAJORS }}
+    steps:
+      - id: check
+        name: Decide
+        run: |
+          commits=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits?per_page=100")
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+          if [ "$head" != "$HEAD_SHA" ]; then
+            echo "Superseded by $head; the run for that commit decides."
+            echo "action=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Exactly one verified Dependabot commit, and it is the head.
+          single=$(jq --arg sha "$HEAD_SHA" 'length == 1 and .[0].sha == $sha
+            and .[0].author.login == "dependabot[bot]"
+            and .[0].commit.verification.verified == true' <<< "$commits")
+          # Dependabot ends that commit message with the update list as YAML between
+          # "---" and "...". Read the last complete block that starts with
+          # updated-dependencies; print nothing when there is none, which disarms.
+          types=$(jq -r '.[0].commit.message' <<< "$commits" | awk '
+            /^---$/ { on = 1; hdr = 0; n = 0; done = 0; next }
+            !on { next }
+            /^\.\.\.$/ { on = 0; done = hdr && n > 0; next }
+            /^updated-dependencies:$/ { hdr = 1; next }
+            !hdr { next }
+            /^- / { t[++n] = "null" }
+            n && /^[- ] *update-type:/ { v = $0; sub(/^[- ] *update-type: */, "", v); if (v != "") t[n] = v }
+            END { if (done) for (i = 1; i <= n; i++) print t[i] }')
+          # Every dependency must qualify: patch and minor always, majors only where
+          # the repository opts in. A dependency without a semver type (a commit-SHA
+          # bump) keeps the PR for a person.
+          eligible=$(jq -R -s --arg majors "$MERGE_MAJORS" '
+            split("\n") | map(select(. != "")) | length > 0 and all(.[];
+              . == "version-update:semver-patch" or . == "version-update:semver-minor"
+              or (. == "version-update:semver-major" and $majors == "true"))' <<< "$types")
+          echo "single=$single eligible=$eligible"
+          if [ "$single" = true ] && [ "$eligible" = true ]; then
+            echo "action=arm" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=disarm" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Arm auto-merge
+        if: steps.check.outputs.action == 'arm'
+        run: gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
+      - name: Leave this update for a person
+        if: ${{ !cancelled() && steps.check.outputs.action != 'arm' && steps.check.outputs.action != 'none' }}
+        run: |
+          # Act only for the live head: an older run must not undo a newer decision.
+          state=$(gh pr view "$PR_URL" --json headRefOid,autoMergeRequest)
+          if [ "$(jq -r .headRefOid <<< "$state")" != "$HEAD_SHA" ]; then
+            echo "Superseded; the run for the current head decides."
+          elif [ "$(jq '.autoMergeRequest != null' <<< "$state")" = true ]; then
+            gh pr merge --disable-auto "$PR_URL"
+          fi
