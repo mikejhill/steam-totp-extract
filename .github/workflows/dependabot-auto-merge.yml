@@ -47,18 +47,47 @@ jobs:
           # Dependabot ends that commit message with the update list as YAML between
           # "---" and "...". Read the last complete block that starts with
           # updated-dependencies; print nothing when there is none, which disarms.
+          # Indirect and security updates often carry no update-type. Then compare the
+          # versions in this dependency's own "from X to Y" lines: same first number is
+          # minor, else major. Anything but plain numbers stays "null", for a person, and
+          # so does every such entry when these lines and the list do not match.
           types=$(jq -r '.[0].commit.message' <<< "$commits" | awk '
+            function plain(v) { return v ~ /^[0-9]+(\.[0-9]+)+$/ }
+            function first(v) { sub(/\..*/, "", v); return v }
+            function value(s) { sub(/^[- ] *[a-z-]+: */, "", s); gsub(/["\047]/, "", s); return s }
             /^---$/ { on = 1; hdr = 0; n = 0; done = 0; next }
+            !on && (/^Bumps \[/ || /^Updates `/) && / from [^ ]+ to [^ ]+$/ {
+              name = $0
+              if (/^Bumps/) { sub(/^Bumps \[/, "", name); sub(/\].*/, "", name) }
+              else { sub(/^Updates `/, "", name); sub(/`.*/, "", name) }
+              from = $(NF - 2); to = $NF; sub(/\.$/, "", to)
+              kind = "null"
+              if (plain(from) && plain(to))
+                kind = "version-update:semver-" (first(from) == first(to) ? "minor" : "major")
+              if ((name, to) in kinds && kinds[name, to] != kind) extra = 1
+              kinds[name, to] = kind; lines[name, to]++
+              next
+            }
             !on { next }
             /^\.\.\.$/ { on = 0; done = hdr && n > 0; next }
             /^updated-dependencies:$/ { hdr = 1; next }
             !hdr { next }
-            /^- / { t[++n] = "null" }
-            n && /^[- ] *update-type:/ { v = $0; sub(/^[- ] *update-type: */, "", v); if (v != "") t[n] = v }
-            END { if (done) for (i = 1; i <= n; i++) print t[i] }')
+            /^- / { t[++n] = "null"; dep[n] = ver[n] = "" }
+            n && /^[- ] *dependency-name:/ { dep[n] = value($0) }
+            n && /^[- ] *dependency-version:/ { ver[n] = value($0) }
+            n && /^[- ] *update-type:/ { v = value($0); if (v != "") t[n] = v }
+            END {
+              if (!done) exit
+              for (i = 1; i <= n; i++) listed[dep[i], ver[i]]++
+              for (key in kinds) if (!listed[key] || lines[key] < listed[key]) extra = 1
+              for (i = 1; i <= n; i++) {
+                if (t[i] == "null" && !extra && (dep[i], ver[i]) in kinds) t[i] = kinds[dep[i], ver[i]]
+                print t[i]
+              }
+            }')
           # Every dependency must qualify: patch and minor always, majors only where
-          # the repository opts in. A dependency without a semver type (a commit-SHA
-          # bump) keeps the PR for a person.
+          # the repository opts in. A dependency whose type is unknown (a commit-SHA
+          # bump, a changed version range) keeps the PR for a person.
           eligible=$(jq -R -s --arg majors "$MERGE_MAJORS" '
             split("\n") | map(select(. != "")) | length > 0 and all(.[];
               . == "version-update:semver-patch" or . == "version-update:semver-minor"

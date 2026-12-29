@@ -1,0 +1,24 @@
+name: Security
+
+# Dependency review and the workflow scan (zizmor) are shared by the owner's
+# repositories; see the README of mikejhill/workflows. The result to require is the
+# check `security / pass`.
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    uses: mikejhill/workflows/.github/workflows/security.yml@e7b748367f8a54543ae6fb5d7983ee9bbbfe79e6 # v1.1.0
+    permissions:
+      contents: read
